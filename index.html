@@ -180,12 +180,12 @@ Plain text with no timestamps still works — you'll tap along once to mark wher
     <div class="row" style="margin-top:13px">
       <div>
         <label>Sentence length</label>
-        <select id="maxSec">
-          <option value="0">Keep original fragments</option>
-          <option value="6">~6 sec</option>
-          <option value="9" selected>~9 sec</option>
-          <option value="13">~13 sec</option>
-          <option value="18">~18 sec</option>
+        <select id="maxWords">
+          <option value="6">Up to 6 words</option>
+          <option value="9" selected>Up to 9 words</option>
+          <option value="12">Up to 12 words</option>
+          <option value="16">Up to 16 words</option>
+          <option value="0">Don't split</option>
         </select>
       </div>
       <div>
@@ -346,9 +346,20 @@ function ytId(input){
 }
 
 /* ---------------------------------------------------- transcript parsing */
+// YouTube's transcript panel hides a screen-reader duration next to every timestamp,
+// so copying it gives you "2:352 minutes, 35 secondsI extend my..." with the line
+// breaks stripped. Put the timestamps back on their own lines and drop the duration.
+function normalizeYouTubeCopy(text){
+  const acc = /(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:\d+\s*hours?[,\s]*)?(?:\d+\s*minutes?[,\s]*)?(?:\d+\s*seconds?)/g;
+  const hits = text.match(acc);
+  if (!hits || hits.length < 2) return text;
+  return text.replace(acc, (m, stamp) => '\n' + stamp + '\n');
+}
+
 function parseTranscript(raw){
-  const text = (raw||'').replace(/\r/g,'').trim();
+  let text = (raw||'').replace(/\r/g,'').trim();
   if (!text) return { lines: [], timed: false };
+  if (!text.includes('-->')) text = normalizeYouTubeCopy(text);
 
   if (text.includes('-->')) {
     const out = [];
@@ -405,6 +416,61 @@ function mergeLines(lines, maxSec){
       continue;
     }
     out.push({ ...l });
+  }
+  return out;
+}
+
+// Words that read badly as the last word of a chunk — breaking after them strands the
+// phrase they introduce at the start of the next line ("...at the / University of Sydney").
+const DANGLING = /^(a|an|the|of|to|and|or|but|in|on|at|for|with|from|by|as|that|this|these|those|is|was|are|were|be|been|being|it|its|our|your|their|his|her|my|i|we|you|they|he|she|not|no|so|if|when|while|than|into|about|will|would|can|could|should|shall|may|might|must|have|has|had|do|does|did|there|which|who|what|because|since|after|before|through|between)$/i;
+
+// Cut long lines down to shadowing-sized chunks. Pieces are balanced so you don't get a
+// two-word orphan, breaks land on a comma or clause end when one is in reach, and the
+// line's timing is spread across the pieces by word position.
+function splitByWords(lines, maxWords){
+  if (!maxWords) return lines;
+  const out = [];
+  for (const l of lines) {
+    const words = l.text.split(/\s+/).filter(Boolean);
+    if (words.length <= maxWords) { out.push({ ...l }); continue; }
+
+    // Aim for equal pieces rather than filling each to the brim.
+    const pieces = Math.ceil(words.length / maxWords);
+    const target = Math.ceil(words.length / pieces);
+
+    const cuts = [];
+    let from = 0;
+    while (words.length - from > maxWords) {
+      let cut = Math.min(from + target, from + maxWords);
+      const lo = from + Math.max(3, target - 3);
+      const hi = Math.min(from + maxWords, words.length - 1);
+      for (let k = lo; k <= hi; k++) {
+        if (/[,;:—–)]$/.test(words[k-1]) && Math.abs(k - (from + target)) < Math.abs(cut - (from + target))) cut = k;
+      }
+      while (cut - from > 3 && DANGLING.test(words[cut-1].replace(/[^A-Za-z']/g, ''))) cut--;
+      cuts.push([from, cut]);
+      from = cut;
+    }
+    cuts.push([from, words.length]);
+    // A one or two word tail reads badly. Absorb it into the previous chunk when that
+    // stays inside the limit, otherwise pull words back so both pieces are usable.
+    const tail = cuts[cuts.length-1];
+    if (cuts.length > 1 && tail[1] - tail[0] <= 2) {
+      const prev = cuts[cuts.length-2];
+      if (tail[1] - prev[0] <= maxWords) { prev[1] = tail[1]; cuts.pop(); }
+      else while (tail[1] - tail[0] < 3 && prev[1] - prev[0] > 3) { prev[1]--; tail[0]--; }
+    }
+
+    const total = words.length;
+    const timed = l.start != null && l.end != null;
+    const span = timed ? l.end - l.start : 0;
+    for (const [a, b] of cuts) {
+      out.push({
+        start: timed ? l.start + span * (a / total) : l.start,
+        end:   timed ? l.start + span * (b / total) : l.end,
+        text:  words.slice(a, b).join(' ')
+      });
+    }
   }
   return out;
 }
@@ -489,7 +555,7 @@ function setPhase(p){
 const setProgress = pct => { $('#prog').style.width = clamp(pct,0,100) + '%'; };
 
 /* ----------------------------------------------------------- rendering */
-const maskLen = t => Math.min(normWords(t).length, 14);
+const maskLen = t => normWords(t).length;
 
 function renderLines(){
   const box = $('#lines');
@@ -861,7 +927,7 @@ function saveSession(){
   try {
     localStorage.setItem('shadow.session', JSON.stringify({
       url: $('#ytUrl').value, raw: $('#rawText').value,
-      maxSec: $('#maxSec').value, lang: $('#lang').value,
+      maxWords: $('#maxWords').value, lang: $('#lang').value,
       hide: $('#hideMode').checked, autoRec: $('#autoRecord').checked,
       autoAdv: $('#autoAdvance').checked, rate: $('#rate').value
     }));
@@ -912,6 +978,18 @@ async function probeApi(){
 }
 probeApi();
 
+// Opened by double-clicking the .html file: YouTube embeds and the microphone are
+// both blocked on file:// URLs, so say so loudly instead of failing mysteriously.
+if (location.protocol === 'file:') {
+  const b = document.createElement('div');
+  b.className = 'banner err';
+  b.innerHTML = '<b>Open this through the launcher, not by double-clicking the file.</b><br>'
+    + 'On a <code>file://</code> address YouTube refuses to play (Error 153) and the microphone is blocked. '
+    + 'Quit this tab, double-click <b>Shadowing Studio.command</b> instead, and it will open the working version at '
+    + '<code>http://localhost:8777</code>.';
+  $('#setup').prepend(b);
+}
+
 async function fetchTranscript(){
   const url = $('#ytUrl').value.trim();
   if (!url) { $('#fetchNote').textContent = 'Paste a YouTube link first.'; return; }
@@ -919,7 +997,8 @@ async function fetchTranscript(){
   btn.disabled = true;
   $('#fetchNote').innerHTML = '<span class="spin"></span> Fetching transcript…';
   try {
-    const r = await fetch('/api/transcript?url=' + encodeURIComponent(url) + '&max=' + $('#maxSec').value);
+    // Ask the server for sentence-shaped lines; the word-count split happens on build.
+    const r = await fetch('/api/transcript?url=' + encodeURIComponent(url) + '&max=14');
     if (!r.ok) throw new Error('no-api');
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || 'failed');
@@ -981,7 +1060,10 @@ async function build(){
 
   S.lang = $('#lang').value;
   let lines = fillEnds(parsed.lines, P.duration());
-  lines = mergeLines(lines, +$('#maxSec').value);
+  // Glue the 1-2 second caption fragments back into sentences first, then cut those
+  // down to the chosen word count — otherwise the word limit just re-splits noise.
+  lines = mergeLines(lines, 14);
+  lines = splitByWords(lines, +$('#maxWords').value);
   S.lines = fillEnds(lines, P.duration());
   loadScores();
   S.recs = {};
@@ -1119,7 +1201,7 @@ try {
   if (s) {
     $('#ytUrl').value = s.url || '';
     $('#rawText').value = s.raw || '';
-    if (s.maxSec) $('#maxSec').value = s.maxSec;
+    if (s.maxWords) $('#maxWords').value = s.maxWords;
     if (s.lang) $('#lang').value = s.lang;
     if (s.rate) $('#rate').value = s.rate;
     if (s.hide != null) $('#hideMode').checked = s.hide;
